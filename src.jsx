@@ -43,7 +43,7 @@ import {
   previewResume,
 } from "./qa-preview.js";
 import { createSequenceGuard, profileJobCacheKey } from "./profile-session.js";
-import { isCurrentMatch, mergePostingStatuses } from "./posting-status.js";
+import { isCurrentMatch, mergePostingStatuses, recommendationDisposition } from "./posting-status.js";
 import {
   displayEvidenceText,
   mergeProfileRefinements,
@@ -963,34 +963,30 @@ function App() {
     return data;
   }
   async function enrichDiscoveredJobs(jobs) {
-    const candidates = jobs
-      .filter((job) => job.apply_url && !job.description)
-      .slice(0, 8);
+    const candidates = jobs.filter((job) => job.apply_url).slice(0, 20);
     if (!candidates.length) return jobs;
+    const urls = [...new Set(candidates.map((job) => job.apply_url))];
     try {
-      const { data, error } = await supabase.functions.invoke(
-        "job-search-ingest-public",
-        {
-          body: {
-            operation: "read_job_postings",
-            urls: candidates.map((job) => job.apply_url),
-          },
-        },
-      );
-      if (error || !Array.isArray(data?.results)) return jobs;
-      const byUrl = new Map(data.results.map((result) => [result.url, result]));
+      const [readResult, verifyResult] = await Promise.all([
+        supabase.functions.invoke("job-search-ingest-public", { body: { operation: "read_job_postings", urls } }),
+        supabase.functions.invoke("job-search-ingest-public", { body: { operation: "verify_postings", urls } }),
+      ]);
+      const byUrl = new Map((readResult.data?.results || []).map((result) => [result.url, result]));
+      const verified = mergePostingStatuses(candidates.map((job) => ({ source_url: job.apply_url })), verifyResult.data?.results || []);
+      const statusByUrl = new Map(verified.map((row) => [row.source_url, row]));
       return jobs.map((job) => {
         const result = byUrl.get(job.apply_url),
-          description = result?.posting?.description;
-        if (!result) return job;
+          description = result?.posting?.description,
+          check = statusByUrl.get(job.apply_url);
         return {
           ...job,
           ...(description ? { description } : {}),
-          ...(result.posting?.expired ? { posting_status: "closed" } : {}),
+          posting_status: check?.posting_status || "unconfirmed",
+          posting_checked_at: check?.posting_checked_at || null,
         };
       });
     } catch {
-      return jobs;
+      return jobs.map((job) => ({ ...job, posting_status: "unconfirmed", posting_checked_at: null }));
     }
   }
   function cleanDiscoveryListing(job, query, place) {
@@ -1081,9 +1077,15 @@ function App() {
     });
     return {
       results: assessed
-        .filter(
-          (job) => job.assessment.recommended && job.posting_status !== "closed",
-        )
+        .map((job) => {
+          const disposition = recommendationDisposition(
+            { verification: job.posting_status === "open" ? "open" : job.posting_status === "closed" ? "closed" : "unknown", lastVerifiedAt: job.posting_checked_at },
+            { eligibility: job.assessment.viable ? "eligible" : job.assessment.relevant ? "exclude" : "unknown", fitEvidence: job.assessment.recommended === true },
+            new Date().toISOString(),
+          );
+          return { ...job, recommendation_lane: disposition.lane, recommendation_status: disposition.status };
+        })
+        .filter((job) => job.recommendation_lane !== "hidden")
         .sort(
           (a, b) =>
             b.assessment.score - a.assessment.score ||
@@ -3006,6 +3008,9 @@ function DiscoveryResultCard({ job, feed, saving, onSave, onOpen, onMark }) {
       <div className="discovery-main">
         <h3>{cleanJobTitle(job.title)}</h3>
         <p className="discovery-employer">{job.employer}</p>
+        {job.posting_status !== "open" && (
+          <p className="posting-availability">Employer availability is unconfirmed.</p>
+        )}
         <ul className="discovery-facts">
           {facts.map((item, index) => (
             <li key={index}>{item}</li>
@@ -3053,8 +3058,8 @@ function DiscoveryResultCard({ job, feed, saving, onSave, onOpen, onMark }) {
                   <PostingDescription text={job.description} />
                 ) : (
                   <p role="status">
-                    Good Work could not verify enough posting detail to assess
-                    this role. It is not being presented as a recommendation.
+                    The job description is unavailable. Use the employer link to
+                    review it.
                   </p>
                 )}
               </>
@@ -3193,16 +3198,21 @@ function Jobs({
   // Older saved rows are re-screened against the current profile and the
   // employer text available in the browser. A previously saved search hit is
   // not allowed to keep presenting itself as a fresh recommendation.
-  const recommendedFeed = availableFeed.filter((job) => {
-    if (job.feedback) return true;
+  const categorizedFeed = availableFeed.map((job) => {
     const description = postings[job.source_url]?.description || job.description || "";
-    return assessDiscoveredJob(
+    const assessment = assessDiscoveredJob(
       { ...job, description, location: job.location_text, pay_as_posted: job.compensation_text },
       profile,
       refinements || {},
       {},
-    ).recommended;
+    );
+    const disposition = recommendationDisposition(
+      { verification: job.posting_status === "open" ? "open" : job.posting_status === "closed" ? "closed" : "unknown", lastVerifiedAt: job.posting_checked_at },
+      { userHistory: Boolean(job.feedback || job.application_note || job.application_packet_id), eligibility: assessment.viable ? "eligible" : assessment.relevant ? "exclude" : "unknown", fitEvidence: assessment.recommended === true },
+    );
+    return { ...job, recommendation_lane: disposition.lane, recommendation_status: disposition.status, profile_assessment: assessment };
   });
+  const recommendedFeed = categorizedFeed.filter((job) => job.recommendation_lane !== "hidden");
   const visible =
     filter === "all"
       ? recommendedFeed
@@ -3382,7 +3392,7 @@ function Jobs({
                   {value === "all"
                     ? recommendedFeed.length
                     : value === "review"
-                      ? recommendedFeed.filter((j) => !j.feedback).length
+                      ? recommendedFeed.filter((j) => !j.feedback || j.recommendation_status !== "open").length
                       : recommendedFeed.filter((j) => j.feedback === value)
                           .length}
                 </span>
@@ -4557,80 +4567,6 @@ function EvidenceVettingCard({ documents, onAddEvidence }) {
     </article>
   );
 }
-function CoverContextCard({ documents, context, onSave }) {
-  const audit = documents.find((doc) => doc.key === "cover")?.audit;
-  const missing = audit?.editorial_plan?.cover_context_missing || [];
-  const [intent, setIntent] = useState(context?.application_intent || "");
-  const [perspective, setPerspective] = useState(
-    context?.application_perspective || "",
-  );
-  const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState("");
-  const needsEmployerFact = missing.some((item) => /employer|mission|operating context/i.test(item));
-  const needsApplicantContext = missing.some((item) => /applicant|perspective/i.test(item));
-  return (
-    <article className="evidence-vetting-card cover-context-card" role="status">
-      <div className="kicker">LETTER CHECK</div>
-      <h3>One more step before a letter</h3>
-      {needsEmployerFact && (
-        <p>
-          Good Work needs a verified detail from the employer’s posting before it
-          can write a company-specific letter. It will not make one up.
-        </p>
-      )}
-      {needsApplicantContext && (
-        <>
-          <p>
-            A good letter needs your own reason and point of view, not a guessed
-            version of either. Two short notes are enough.
-          </p>
-          <label className="document-edit-field">
-            <span>Why does this role or employer interest you?</span>
-            <textarea
-              value={intent}
-              maxLength={500}
-              rows="3"
-              onChange={(event) => setIntent(event.target.value)}
-              placeholder="For example: I want to…"
-            />
-          </label>
-          <label className="document-edit-field">
-            <span>What should the reader understand about how you approach this work?</span>
-            <textarea
-              value={perspective}
-              maxLength={700}
-              rows="4"
-              onChange={(event) => setPerspective(event.target.value)}
-              placeholder="For example: I have learned that…"
-            />
-          </label>
-          <button
-            type="button"
-            className="btn primary small"
-            disabled={busy || !intent.trim() || !perspective.trim()}
-            onClick={async () => {
-              setBusy(true);
-              setStatus("");
-              const ok = await onSave({
-                intent: intent.trim(),
-                perspective: perspective.trim(),
-              });
-              setStatus(
-                ok
-                  ? "Saved. Rechecking this letter now."
-                  : "Could not save yet. Your notes are still here.",
-              );
-              setBusy(false);
-            }}
-          >
-            {busy ? "Saving…" : "Save and recheck"}
-          </button>
-          {status && <p className="document-save-note">{status}</p>}
-        </>
-      )}
-    </article>
-  );
-}
 function DocumentBlocksView({ blocks = [], experience = false }) {
   const normalized = documentBlocks({ blocks });
   const groups = [];
@@ -5012,6 +4948,9 @@ function JobCard({
       </div>
       {job.posting_status === "closed" && (
         <p className="posting-availability closed">This posting is closed.</p>
+      )}
+      {job.recommendation_status === "unconfirmed" && (
+        <p className="posting-availability">Availability needs confirmation.</p>
       )}
       {job.source_type === "user_shared_link" && (
         <p className="job-origin">Added from your link</p>
@@ -5639,14 +5578,15 @@ function JobPanel({
       interviewAnswers,
     ),
     jobDocuments = baseDocuments,
-    resumeBlocked = jobDocuments.find((doc) => doc.key === "resume")?.readiness === "not_ready",
-    coverBlocked = jobDocuments.find((doc) => doc.key === "cover")?.readiness === "not_ready",
+    documentGenerationBlocked = jobDocuments.some(
+      (doc) =>
+        (doc.key === "resume" || doc.key === "cover") &&
+        doc.readiness === "not_ready",
+    ),
     activeDocument =
-      (selectedDocument === "resume" && resumeBlocked) ||
-      (selectedDocument === "cover" && coverBlocked)
-        ? resumeBlocked
-          ? "guide"
-          : "resume"
+      documentGenerationBlocked &&
+      (selectedDocument === "resume" || selectedDocument === "cover")
+        ? "guide"
         : selectedDocument;
   function editDocument(doc, section, blocks) {
     const current = packetRef.current || {},
@@ -5812,27 +5752,6 @@ function JobPanel({
       return next;
     });
   }
-  async function saveCoverContext({ intent, perspective }) {
-    const current = packetRef.current || packet || {};
-    const answers = {
-      ...(current.answers || {}),
-      application_intent: intent,
-      application_perspective: perspective,
-    };
-    const next = { ...current, answers };
-    packetRef.current = next;
-    setPacket(next);
-    if (preview) return true;
-    return (docSaveQueue.current = docSaveQueue.current.then(() =>
-      savePacket(
-        job,
-        current.resume_guidance || "",
-        current.cover_letter_draft || "",
-        current.gaps_risks || [],
-        answers,
-      ),
-    ));
-  }
   const evidenceItems = Array.isArray(job.score_evidence)
     ? job.score_evidence
         .map((x) => safeDisplayText(displayEvidenceText(x)))
@@ -5896,24 +5815,18 @@ function JobPanel({
             This posting is no longer accepting applications.
           </p>
         )}
-        <nav className="tabs" aria-label="Job workspace">
-          {[
-            ["Overview", "Job review"],
-            ["Application kit", "Materials"],
-            ["Apply & track", "Apply & track"],
-          ].map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              role="tab"
-              aria-selected={tab === value}
-              className={tab === value ? "sel" : ""}
-              onClick={() => setTab(value)}
-            >
-              {label}
-            </button>
-          ))}
-        </nav>
+        <div className="job-direct-actions" aria-label="Job actions">
+          <button
+            type="button"
+            className="btn primary small"
+            onClick={() => {
+              setSelectedDocument("resume");
+              setTab("Application kit");
+            }}
+          >
+            Create application materials
+          </button>
+        </div>
         <div
           className="card-actions job-direct-feedback"
           aria-label="Mark this job"
@@ -6125,10 +6038,10 @@ function JobPanel({
                   value={activeDocument}
                   onChange={(e) => setSelectedDocument(e.target.value)}
                 >
-                  {!resumeBlocked && (
+                  {!documentGenerationBlocked && (
                     <option value="resume">Résumé</option>
                   )}
-                  {!coverBlocked && (
+                  {!documentGenerationBlocked && (
                     <option value="cover">Cover letter</option>
                   )}
                   <option value="guide">Interview prep</option>
@@ -6137,25 +6050,13 @@ function JobPanel({
                   </option>
                 </select>
               </label>
-              {resumeBlocked && (
+              {documentGenerationBlocked && (
                 <EvidenceVettingCard
                   documents={jobDocuments}
                   onAddEvidence={() => {
                     close();
                     changeAppTab("preferences");
                     setResumeOpen(true);
-                  }}
-                />
-              )}
-              {coverBlocked && !resumeBlocked && (
-                <CoverContextCard
-                  documents={jobDocuments}
-                  context={packet?.answers}
-                  onSave={async ({ intent, perspective }) => {
-                    const saved = await saveCoverContext({ intent, perspective });
-                    if (saved)
-                      setSelectedDocument("cover");
-                    return saved;
                   }}
                 />
               )}
