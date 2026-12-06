@@ -1,11 +1,11 @@
 export function mergePostingStatuses(rows = [], results = []) {
-  const byUrl = new Map((Array.isArray(results) ? results : []).map(result => [result?.url, result]));
+  const byUrl = new Map((Array.isArray(results) ? results : []).filter(result => typeof result?.url === 'string' && result.url.trim()).map(result => [result.url, result]));
   return (Array.isArray(rows) ? rows : []).map(row => {
     const result = byUrl.get(row?.source_url);
     const sourceStatus = String(result?.status || '').toLowerCase();
-    const status = result?.open || sourceStatus === 'open' ? 'open'
-      : ['closed', 'expired', 'filled', 'not_found', 'removed', 'inactive'].includes(sourceStatus) && !result?.unavailable ? 'closed'
-        : 'unconfirmed';
+    const status = result?.unavailable === true ? 'unconfirmed'
+      : ['closed', 'expired', 'filled', 'not_found', 'removed', 'inactive'].includes(sourceStatus) ? 'closed'
+        : result?.open === true || sourceStatus === 'open' ? 'open' : 'unconfirmed';
     return { ...row, posting_status: status, posting_checked_at: result?.checkedAt || null };
   });
 }
@@ -22,7 +22,7 @@ const VERIFIED_STATUSES = new Set(['open', 'closed', 'unavailable']);
 // verified record by themselves.
 export function applyPostingObservation(previous = {}, observation) {
   const next = { ...previous };
-  if (!observation || observation.jobKey !== previous.jobKey || !VERIFIED_STATUSES.has(observation.status)) return next;
+  if (typeof previous.jobKey !== 'string' || !previous.jobKey.trim() || !observation || observation.jobKey !== previous.jobKey || !VERIFIED_STATUSES.has(observation.status)) return next;
   const observedAt = Date.parse(observation.at);
   if (!Number.isFinite(observedAt)) return next;
   const priorAttempt = Date.parse(previous.lastAttemptAt);
@@ -30,7 +30,7 @@ export function applyPostingObservation(previous = {}, observation) {
 
   next.lastAttemptAt = observation.at;
   if (observation.status === 'unavailable' || observation.authoritative !== true) {
-    next.verification = 'unknown';
+    next.verification = previous.closedAt ? 'closed' : 'unknown';
     return next;
   }
 
@@ -50,14 +50,16 @@ export function applyPostingObservation(previous = {}, observation) {
 // visible, but an unverified, stale, unsupported, or hard-ineligible role is
 // never promoted as a current recommendation.
 export function recommendationDisposition(job = {}, match = {}, now = new Date().toISOString(), maxAgeDays = 7) {
-  if (match.userHistory) return { lane: 'saved', status: job.verification || 'unconfirmed' };
+  const closed = Boolean(job.closedAt) || job.verification === 'closed';
+  const verifiedAt = Date.parse(job.lastVerifiedAt);
+  const nowAt = Date.parse(now);
+  const fresh = Number.isFinite(maxAgeDays) && maxAgeDays > 0 && Number.isFinite(verifiedAt) && Number.isFinite(nowAt) && nowAt >= verifiedAt && nowAt - verifiedAt <= maxAgeDays * DAY_MS;
+  if (match.userHistory) return { lane: 'saved', status: closed ? 'closed' : job.verification === 'open' && fresh ? 'open' : 'unconfirmed' };
   if (job.closedAt || job.verification === 'closed' || match.eligibility === 'exclude') {
     return { lane: 'hidden', status: job.closedAt || job.verification === 'closed' ? 'closed' : 'ineligible' };
   }
-  const verifiedAt = Date.parse(job.lastVerifiedAt);
-  const nowAt = Date.parse(now);
   const age = nowAt - verifiedAt;
-  if (job.verification !== 'open' || !Number.isFinite(verifiedAt) || !Number.isFinite(nowAt) || age < 0 || age > maxAgeDays * DAY_MS ||
+  if (job.verification !== 'open' || !fresh ||
     match.eligibility !== 'eligible' || match.legacyUnreviewed || match.fitEvidence !== true) {
     return { lane: 'review', status: 'unconfirmed' };
   }
