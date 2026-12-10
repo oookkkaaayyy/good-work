@@ -43,6 +43,7 @@ import {
   previewResume,
 } from "./qa-preview.js";
 import { createSequenceGuard, profileJobCacheKey } from "./profile-session.js";
+import { mayCreateSelfServiceProfile, resolveOwnerProfiles } from "./profile-initialization.js";
 import { isCurrentMatch, mergePostingStatuses, recommendationDisposition } from "./posting-status.js";
 import {
   displayEvidenceText,
@@ -332,20 +333,21 @@ function App() {
         retryRead(() => supabase.rpc("good_work_my_profile")),
       ]);
       if (!profileLoadGuard.current.isCurrent(request)) return;
-      if (owners.error) {
+      const ownerLookup = resolveOwnerProfiles(owners);
+      if (!ownerLookup.ok) {
         setLoadError(
           "Your account could not load. Check your connection and try again.",
         );
         return;
       }
-      const owner = Array.isArray(owners.data) && owners.data.length > 0;
-      const all = owner ? owners.data : [];
+      const owner = ownerLookup.owner;
+      const all = ownerLookup.profiles;
       setIsOwner(owner);
       setProfiles(all);
       let memberRows = Array.isArray(memberResult.data)
         ? memberResult.data
         : [];
-      if (!owner && !memberResult.error && !memberRows.length) {
+      if (mayCreateSelfServiceProfile(owner, memberResult)) {
         const { data: setupRows, error: setupError } = await supabase.rpc(
           "good_work_create_self_service_profile",
         );

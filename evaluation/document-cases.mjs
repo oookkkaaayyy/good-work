@@ -142,7 +142,7 @@ export const documentCases = [
           "Team Member",
           "2025 to present",
           "Seaside Yogurt",
-          "Huntington Beach, CA",
+          "Southern California",
           [
             "Helped customers choose products and resolved routine order questions.",
             "Processed payments and balanced the register at the end of assigned shifts.",
